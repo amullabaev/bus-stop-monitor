@@ -67,12 +67,20 @@ class GtfsStatic:
         return start <= key <= end and weekdays[day.weekday()]
 
 
-def download_static_zip(feed_key: str) -> bytes:
-    """Fetch the GTFS static zip for feed_key into memory (never written to disk)."""
+def ensure_static_zip(feed_key: str) -> "config.Path":
+    """Download the GTFS static zip for feed_key if missing or stale, return its path."""
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    path = config.DATA_DIR / config.FEEDS[feed_key]["static"]
+    if path.exists() and (time.time() - path.stat().st_mtime) < config.STATIC_CACHE_MAX_AGE_SECONDS:
+        return path
+
     url = f"{config.GTFS_BASE_URL}/{config.FEEDS[feed_key]['static']}"
     response = requests.get(url, timeout=config.HTTP_TIMEOUT_SECONDS)
     response.raise_for_status()
-    return response.content
+    tmp = path.with_suffix(".tmp")  # replace atomically so a crash never leaves a partial zip
+    tmp.write_bytes(response.content)
+    tmp.replace(path)
+    return path
 
 
 def _read_csv(zf: zipfile.ZipFile, filename: str):
@@ -82,10 +90,11 @@ def _read_csv(zf: zipfile.ZipFile, filename: str):
 
 
 def load_static_data(feed_key: str) -> GtfsStatic:
-    """Download and parse stops/routes/trips/calendar for feed_key, all in memory."""
-    archive = download_static_zip(feed_key)
+    """Parse stops/routes/trips/calendar out of the on-disk GTFS static zip for feed_key."""
+    path = ensure_static_zip(feed_key)
+    archive = path.read_bytes()
     data = GtfsStatic(transport_type=feed_key,
-                      loaded_at=time.time(), archive=archive)
+                      loaded_at=path.stat().st_mtime, archive=archive)
 
     with zipfile.ZipFile(io.BytesIO(archive)) as zf:
         for row in _read_csv(zf, "stops.txt"):
